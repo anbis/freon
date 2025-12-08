@@ -1,151 +1,167 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <SD.h>
-#include "User_Setup.h"
+#include "User_Setup.h" // Ensure this library is installed/configured if used by TFT_eSPI, otherwise comment out
 #include <math.h>
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 #include <ArduinoJson.h>
-#include <NTPClient.h>
-#include <WiFiUdp.h>
 #include <time.h>
+#include <sys/time.h> // For settimeofday
 
-WiFiUDP ntpUDP;
-NTPClient timeClient(ntpUDP, "pool.ntp.org");
-
-const char* TIME_SYNC_FILE = "/timesync.txt";
-long timeOffset = 0; // Offset in seconds from device boot to actual time
-time_t lastSyncTime = 0; // Stores the last synchronized epoch time
-
-String currentLogFileName = "/adc_log_0.csv"; // Default file name
+// ================= CONFIGURATION =================
 
 const char* ssid = "Freon";
 const char* password = "password";
 
-AsyncWebServer server(80);
-AsyncWebSocket ws("/ws");
+#define LED_PIN 2
 
-SPIClass spi_sd(HSPI);
+// SD Card Pins
+#define SD_CS    5
+#define SD_MOSI  23
+#define SD_MISO  19
+#define SD_SCK   18
 
-#define SD_CS    5 // New SD_CS pin (non-ADC)
-#define SD_MOSI  23 // New SD_MOSI pin (non-ADC)
-#define SD_MISO  19 // New SD_MISO pin (non-ADC)
-#define SD_SCK   18 // New SD_SCK pin (non-ADC)
+// NTC Configuration
+#define THERMISTOR_NOMINAL 10000 // 10k
+#define TEMP_NOMINAL       25    // 25 C
+#define B_COEFFICIENT      3950
+#define SERIES_RESISTOR    10000 // 10k
 
-#define LED_PIN 2 // Onboard LED pin
+// Sensor Structure for easy management
+struct PressureSensorConfig {
+  int pin;
+  const char* type; // "LP" or "HP"
+  float minPressure;
+  float maxPressure;
+  float minVoltage; // In Volts
+  float maxVoltage; // In Volts
+};
 
-// Define NTC Thermistor pin and constants
-#define THERMISTOR_NOMINAL_RESISTANCE 10000 // R0 = 10k ohms
-#define TEMPERATURE_NOMINAL 25 // T0 = 25 degrees Celsius
-#define B_COEFFICIENT 3950 // B value of the thermistor
-#define SERIES_RESISTOR 10000 // R1 = 10k ohms (resistor in series with thermistor)
+// Define Sensors here (Order matters for CSV columns)
+PressureSensorConfig pressureSensors[] = {
+  {34, "LP", -0.5, 3.0, 0.0, 3.3}, // ADC1_CH6
+  {35, "LP", -0.5, 3.0, 0.0, 3.3}, // ADC1_CH7
+  {36, "HP", 0.0, 30.0, 0.0, 3.3}, // ADC1_CH0
+  {39, "HP", 0.0, 30.0, 0.0, 3.3}  // ADC1_CH3
+};
 
-// Define ADC conversion constants
-#define ADC_MAX_VALUE 4095.0 // 12-bit ADC
-#define ADC_REF_VOLTAGE 3.3 // ESP32 ADC reference voltage
+const int ntcPins[] = {32, 33};
 
-// Pressure sensor calibration constants
-// Low pressure sensor (-0.5 to 3 bar) mapping 0V-3.3V
-#define LP_MIN_PRESSURE -0.5
-#define LP_MAX_PRESSURE 3.0
-#define LP_MIN_VOLTAGE 0.0 // Assuming 0V corresponds to min pressure
-#define LP_MAX_VOLTAGE 3.3 // Assuming 3.3V corresponds to max pressure
-
-// High pressure sensor (0 to 30 bar) mapping 0V-3.3V
-#define HP_MIN_PRESSURE 0.0
-#define HP_MAX_PRESSURE 30.0
-#define HP_MIN_VOLTAGE 0.0 // Assuming 0V corresponds to min pressure
-#define HP_MAX_VOLTAGE 3.3 // Assuming 3.3V corresponds to max pressure
-
-
-// Define ADC pins (using only ADC1 channels, 4 pressure sensor inputs)
-const int adcPins[] = {34, 35, 36, 39}; // ADC1_CH6, ADC1_CH7 (Low Pressure), ADC1_CH0, ADC1_CH3 (High Pressure)
-const int numAdcPins = sizeof(adcPins) / sizeof(adcPins[0]);
-
-// Define NTC Thermistor pins (using only ADC1 channels, 2 temperature sensor inputs)
-const int ntcPins[] = {32, 33}; // ADC1_CH4, ADC1_CH5
+// Derived constants
+const int numPressureSensors = sizeof(pressureSensors) / sizeof(pressureSensors[0]);
 const int numNtcPins = sizeof(ntcPins) / sizeof(ntcPins[0]);
 
+// ================= GLOBALS =================
 
-unsigned long previousMillis = 0;
-const long interval = 1000; // 1 second
-unsigned long lastTimeSaveMillis = 0;
-const long timeSaveInterval = 60000; // 1 minute
+String currentLogFileName = "/adc_log_0.csv";
+const char* TIME_SYNC_FILE = "/timesync.txt";
 
-void blinkNormal() {
-  digitalWrite(LED_PIN, HIGH);
-  delay(150); // On for 50ms
-  digitalWrite(LED_PIN, LOW);
-}
+AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
+SPIClass spi_sd(HSPI);
 
-void blinkFast() {
-  digitalWrite(LED_PIN, HIGH);
-  delay(50); // On for 50ms
-  digitalWrite(LED_PIN, LOW);
-  delay(50); // Off for 50ms
-  digitalWrite(LED_PIN, HIGH);
-  delay(50); // On for 50ms
-  digitalWrite(LED_PIN, LOW);
+unsigned long lastLogTime = 0;
+const long logInterval = 1000;       // 1 second
+unsigned long lastSyncSaveTime = 0;
+const long syncSaveInterval = 60000; // 1 minute
+
+// ================= HELPER FUNCTIONS =================
+
+void blinkLED(int count, int delayMs) {
+  for (int i = 0; i < count; i++) {
+    digitalWrite(LED_PIN, HIGH);
+    delay(delayMs);
+    digitalWrite(LED_PIN, LOW);
+    if (i < count - 1) delay(delayMs);
+  }
 }
 
 void logMessage(String message) {
   Serial.println(message);
-  StaticJsonDocument<128> logDoc;
-  logDoc["type"] = "log";
-  logDoc["message"] = message;
-  String jsonString;
-  serializeJson(logDoc, jsonString);
-  ws.textAll(jsonString);
-}
-
-float readNTC(int pin) {
-  int adcNTC = analogRead(pin);
-  float resistance = SERIES_RESISTOR * (4095.0 - adcNTC) / adcNTC;
-  float steinhart;
-  steinhart = resistance / THERMISTOR_NOMINAL_RESISTANCE;
-  steinhart = log(steinhart);
-  steinhart /= B_COEFFICIENT;
-  steinhart += 1.0 / (TEMPERATURE_NOMINAL + 273.15);
-  steinhart = 1.0 / steinhart;
-  steinhart -= 273.15;
-  return steinhart;
-}
-
-// Function to convert raw ADC value to voltage
-float convertAdcToVoltage(int rawAdcValue) {
-  return (rawAdcValue * ADC_REF_VOLTAGE) / ADC_MAX_VALUE;
-}
-
-// Function to convert voltage to pressure using linear scaling
-float convertVoltageToPressure(float voltage, float min_pressure, float max_pressure, float min_voltage, float max_voltage) {
-  if (voltage < min_voltage) voltage = min_voltage;
-  if (voltage > max_voltage) voltage = max_voltage;
-  
-  float pressure = ((voltage - min_voltage) / (max_voltage - min_voltage)) * (max_pressure - min_pressure) + min_pressure;
-  return pressure;
-}
-
-void saveTimeSync() {
-  File timeFile = SD.open(TIME_SYNC_FILE, FILE_WRITE);
-  if (timeFile) {
-    timeFile.println(lastSyncTime);
-    timeFile.close();
-    logMessage("Time sync saved to SD card.");
-  } else {
-    logMessage("Error saving time sync to SD card!");
+  if (ws.count() > 0) {
+    StaticJsonDocument<256> logDoc;
+    logDoc["type"] = "log";
+    logDoc["message"] = message;
+    String jsonString;
+    serializeJson(logDoc, jsonString);
+    ws.textAll(jsonString);
   }
 }
 
+// Optimized NTC Reading using analogReadMilliVolts
+float readNTC(int pin) {
+  // Use raw ADC for calculation and convert to voltage
+  uint32_t rawAdc = analogRead(pin); 
+  uint32_t mv = (rawAdc / 4095.0) * 3300.0; // Convert raw ADC to millivolts
+  
+  // Prevent division by zero if disconnected (pull-down)
+  if (mv == 0) return -273.15; 
+  if (mv >= 3300) return -273.15; // Short or issue
+
+  // Convert mV to Resistance
+  // Voltage Divider: Vout = Vin * (R_NTC / (R_NTC + R_SERIES))
+  // However, usually NTC is strictly: V_meas = 3.3 * R_NTC / (R_NTC + R_Series) or inverted.
+  // Assuming Standard setup: GND -> NTC -> PIN -> Resistor -> 3.3V (Pullup)
+  // Or: GND -> Resistor -> PIN -> NTC -> 3.3V
+  
+  // Using formula from your original code adjusted for mV inputs (3300mV max):
+  // original: float resistance = SERIES_RESISTOR * (4095.0 - adcNTC) / adcNTC;
+  // This implies NTC is on the ground side (Pull-up resistor configuration)
+  float voltage = mv / 1000.0;
+  float resistance = SERIES_RESISTOR * (3.3 - voltage) / voltage;
+
+  float steinhart;
+  steinhart = resistance / THERMISTOR_NOMINAL; // (R/Ro)
+  steinhart = log(steinhart);                  // ln(R/Ro)
+  steinhart /= B_COEFFICIENT;                  // 1/B * ln(R/Ro)
+  steinhart += 1.0 / (TEMP_NOMINAL + 273.15); // + (1/To)
+  steinhart = 1.0 / steinhart;                 // Invert
+  steinhart -= 273.15;                         // Convert to C
+
+  return steinhart;
+}
+
+// Convert voltage to pressure (Linear)
+float getPressure(float voltage, PressureSensorConfig &config) {
+  if (voltage < config.minVoltage) voltage = config.minVoltage;
+  if (voltage > config.maxVoltage) voltage = config.maxVoltage;
+
+  return ((voltage - config.minVoltage) / (config.maxVoltage - config.minVoltage)) * 
+         (config.maxPressure - config.minPressure) + config.minPressure;
+}
+
+// Save internal RTC time to SD
+void saveTimeSync() {
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  
+  File timeFile = SD.open(TIME_SYNC_FILE, FILE_WRITE);
+  if (timeFile) {
+    timeFile.println(tv.tv_sec);
+    timeFile.close();
+    // Only log to serial to avoid websocket spam
+    Serial.println("Time sync saved to SD."); 
+  }
+}
+
+// Load time from SD to internal RTC
 void loadTimeSync() {
+  if (!SD.exists(TIME_SYNC_FILE)) return;
+  
   File timeFile = SD.open(TIME_SYNC_FILE, FILE_READ);
   if (timeFile) {
     String line = timeFile.readStringUntil('\n');
-    lastSyncTime = line.toInt();
-    timeOffset = lastSyncTime - (millis() / 1000);
+    time_t lastEpoch = line.toInt();
+    
+    // Set internal time
+    struct timeval tv;
+    tv.tv_sec = lastEpoch;
+    tv.tv_usec = 0;
+    settimeofday(&tv, NULL);
+    
     timeFile.close();
-    logMessage("Time sync loaded from SD card: " + String(lastSyncTime));
-  } else {
-    logMessage("No previous time sync found on SD card.");
+    logMessage("Time loaded from SD: " + String(lastEpoch));
   }
 }
 
@@ -154,119 +170,151 @@ String findNextLogFileName() {
   String fileName;
   while (true) {
     fileName = "/adc_log_" + String(fileIndex) + ".csv";
-    if (!SD.exists(fileName)) {
-      return fileName;
-    }
+    if (!SD.exists(fileName)) return fileName;
     fileIndex++;
+    if (fileIndex > 9999) break; // Safety break
   }
+  return "/adc_log_overflow.csv";
 }
 
-// Helper to read and parse CSV data for pagination
+// ================= WEB HANDLERS =================
+
+// MEMORY SAFE CSV READER
 void readCsvPaginated(AsyncWebServerRequest *request) {
+  if (!SD.exists(currentLogFileName)) {
+    request->send(404, "application/json", "{\"error\":\"File not found\"}");
+    return;
+  }
+
   File dataFile = SD.open(currentLogFileName, FILE_READ);
   if (!dataFile) {
-    request->send(500, "application/json", "{\"error\":\"Error opening " + currentLogFileName + "\"}");
+    request->send(500, "application/json", "{\"error\":\"Cannot open file\"}");
     return;
   }
 
   int pageSize = 10;
-  if (request->hasParam("pageSize")) {
-    pageSize = request->getParam("pageSize")->value().toInt();
-    if (pageSize <= 0 || pageSize > 1000) pageSize = 10; // Cap page size
-  }
-
+  if (request->hasParam("pageSize")) pageSize = request->getParam("pageSize")->value().toInt();
   int page = 1;
-  if (request->hasParam("page")) {
-    page = request->getParam("page")->value().toInt();
-    if (page <= 0) page = 1;
-  }
+  if (request->hasParam("page")) page = request->getParam("page")->value().toInt();
+  if (pageSize < 1) pageSize = 10;
+  if (page < 1) page = 1;
 
+  // 1. Read Header
   String headerLine = dataFile.readStringUntil('\n');
   headerLine.trim();
-  String headers[20]; // Max 20 columns
-  int colCount = 0;
-  int lastComma = -1;
-  for (int i = 0; i < headerLine.length(); i++) {
-    if (headerLine.charAt(i) == ',') {
-      headers[colCount++] = headerLine.substring(lastComma + 1, i);
-      lastComma = i;
-    }
-  }
-  headers[colCount++] = headerLine.substring(lastComma + 1);
 
-  // Read all lines into a vector of strings
-  std::vector<String> lines;
+  // 2. Count total lines (Records) - Streaming, low RAM usage
+  int totalRecords = 0;
   while (dataFile.available()) {
-    String line = dataFile.readStringUntil('\n');
-    line.trim();
-    if (line.length() > 0) {
-      lines.push_back(line);
-    }
+    if (dataFile.read() == '\n') totalRecords++;
   }
-  dataFile.close();
+  
+  // Note: readStringUntil might leave the file pos at end. 
+  // If the last line didn't have \n, totalRecords might be off by 1 depending on write method.
+  // Since we println(), it usually has \n.
 
-  int totalRecords = lines.size();
   int totalPages = (totalRecords + pageSize - 1) / pageSize;
-  if (page > totalPages && totalPages > 0) page = totalPages;
+  if (totalPages == 0) totalPages = 1;
+  if (page > totalPages) page = totalPages;
 
-  DynamicJsonDocument doc(4096); // Adjust size as needed
+  // 3. Prepare JSON Response
+  // Using chunked response is complex for ArduinoJson, simpler to create a Doc for just one page
+  DynamicJsonDocument doc(8192); // Large enough for 10 rows
   doc["page"] = page;
   doc["pageSize"] = pageSize;
   doc["totalRecords"] = totalRecords;
   doc["totalPages"] = totalPages;
-
   JsonArray dataArray = doc.createNestedArray("data");
 
-  int startIndex = totalRecords - (page * pageSize);
-  int endIndex = totalRecords - ((page - 1) * pageSize);
+  // 4. Extract Headers
+  // We need to parse headers to create key-value objects
+  std::vector<String> headers;
+  int start = 0;
+  int end = headerLine.indexOf(',');
+  while (end != -1) {
+    headers.push_back(headerLine.substring(start, end));
+    start = end + 1;
+    end = headerLine.indexOf(',', start);
+  }
+  headers.push_back(headerLine.substring(start));
 
-  if (startIndex < 0) startIndex = 0;
-  if (endIndex > totalRecords) endIndex = totalRecords;
+  // 5. Seek to the requested page
+  // We want the *newest* data usually shown first? 
+  // The original code tried to show bottom-up. Let's stick to standard top-down or bottom-up logic.
+  // Original logic: "startIndex = totalRecords - (page * pageSize)" -> implying Page 1 is newest data (bottom of file).
 
-  for (int i = endIndex - 1; i >= startIndex; i--) {
-    String line = lines[i];
-    DynamicJsonDocument rowDoc(512); // Adjust size as needed
-    lastComma = -1;
-    int currentCol = 0;
-    for (int j = 0; j < line.length(); j++) {
-      if (line.charAt(j) == ',') {
-        if (currentCol < colCount) {
-          rowDoc[headers[currentCol]] = line.substring(lastComma + 1, j);
-        }
-        lastComma = j;
-        currentCol++;
-      }
-    }
-    if (currentCol < colCount) {
-      rowDoc[headers[currentCol]] = line.substring(lastComma + 1);
-    }
-    dataArray.add(rowDoc);
+  int skipLines = totalRecords - (page * pageSize); // Calculate how many lines to skip from start (after header)
+  int linesToRead = pageSize;
+
+  if (skipLines < 0) {
+    // If last page (top of file) has fewer than pageSize records
+    linesToRead += skipLines; // Reduce lines to read
+    skipLines = 0; 
   }
 
-  String jsonResponse;
-  serializeJson(doc, jsonResponse);
-  request->send(200, "application/json", jsonResponse);
-}
+  // Rewind to after header
+  dataFile.seek(0);
+  dataFile.readStringUntil('\n'); // Skip header
 
+  // Skip lines loop
+  for (int i = 0; i < skipLines; i++) {
+    dataFile.readStringUntil('\n');
+  }
+
+  // Read the specific lines
+  // To match original logic (Reverse order within the page), we might read them into a temp array
+  // OR just send them in file order (Time ascending). Usually Time Descending is preferred for logs.
+  // For simplicity and RAM safety, we send them in file order (Oldest -> Newest) for that block.
+  // Frontend can reverse array.
+
+  for (int i = 0; i < linesToRead; i++) {
+    if (!dataFile.available()) break;
+    String line = dataFile.readStringUntil('\n');
+    line.trim();
+    if (line.length() == 0) continue;
+
+    JsonObject row = dataArray.createNestedObject();
+    int c = 0;
+    int lineStart = 0;
+    int lineEnd = line.indexOf(',');
+    
+    while (lineEnd != -1 && c < headers.size()) {
+      row[headers[c]] = line.substring(lineStart, lineEnd);
+      lineStart = lineEnd + 1;
+      lineEnd = line.indexOf(',', lineStart);
+      c++;
+    }
+    if (c < headers.size()) {
+      row[headers[c]] = line.substring(lineStart);
+    }
+  }
+
+  dataFile.close();
+
+  String response;
+  serializeJson(doc, response);
+  request->send(200, "application/json", response);
+}
 
 void onWebSocketEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
   if (type == WS_EVT_CONNECT) {
-    Serial.println("WebSocket client connected");
-  } else if (type == WS_EVT_DISCONNECT) {
-    Serial.println("WebSocket client disconnected");
+    Serial.println("WS Connected");
   } else if (type == WS_EVT_DATA) {
     AwsFrameInfo *info = (AwsFrameInfo*)arg;
     if (info->final && info->index == 0 && info->len == len && info->opcode == WS_TEXT) {
-      DynamicJsonDocument doc(256);
+      StaticJsonDocument<200> doc;
       DeserializationError error = deserializeJson(doc, data, len);
       if (!error) {
         if (doc["type"] == "sync_time") {
           long epoch = doc["epoch"];
-          timeOffset = epoch - (millis() / 1000);
-          lastSyncTime = epoch;
+          
+          struct timeval tv;
+          tv.tv_sec = epoch;
+          tv.tv_usec = 0;
+          settimeofday(&tv, NULL);
+          
           saveTimeSync();
-          Serial.print("Time synchronized to: ");
-          Serial.println(epoch);
+          logMessage("Time Synchronized via WS");
         }
       }
     }
@@ -280,316 +328,223 @@ const char index_html[] PROGMEM = R"rawliteral(
   <title>Freon Data</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <style>
-    body { font-family: Arial, sans-serif; }
-    .container { padding: 20px; }
-    .sensor { margin-bottom: 10px; }
+    body { font-family: sans-serif; padding: 20px; }
+    .card { background: #f4f4f4; padding: 15px; margin-bottom: 10px; border-radius: 8px; }
+    .log-box { height: 150px; overflow-y: scroll; background: #222; color: #0f0; padding: 5px; font-family: monospace; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+    th, td { border: 1px solid #ddd; padding: 8px; text-align: center; }
+    th { background-color: #333; color: white; }
   </style>
 </head>
 <body>
-  <div class="container">
-    <h1>Sensor Readings</h1>
-    <div class="sensor">Current Time: <span id="current-time"></span></div>
-    <div id="ntc-temperatures"></div>
-    <div id="adc-values"></div>
+  <h2>Freon Sensor Data</h2>
+  <div class="card">
+    <div>Time: <b id="time">--:--:--</b></div>
+    <div id="sensors"></div>
+  </div>
 
-    <h2>System Logs</h2>
-    <div id="system-logs" style="height: 150px; overflow-y: scroll; border: 1px solid #ccc; padding: 5px; margin-bottom: 20px;"></div>
+  <div class="card">
+    <h3>System Logs</h3>
+    <div id="system-logs" class="log-box"></div>
+  </div>
 
-    <h2>Time Synchronization</h2>
-    <div>
-      <label for="date-input">Date:</label>
-      <input type="date" id="date-input">
-    </div>
-    <div>
-      <label for="time-input">Time:</label>
-      <input type="time" id="time-input">
-    </div>
-    <button onclick="syncTime()">Sync Time</button>
+  <div class="card">
+    <h3>Sync Time</h3>
+    <input type="datetime-local" id="sync-dt">
+    <button onclick="syncTime()">Sync</button>
+  </div>
 
-    <h2>Live Data Table</h2>
-    <button onclick="fetchTableData(currentPage)">Refresh Table</button>
-    <table id="data-table" border="1" style="width:100%; border-collapse: collapse; margin-top: 10px;">
-      <thead>
-        <tr id="table-header"></tr>
-      </thead>
-      <tbody id="table-body">
-      </tbody>
-    </table>
-    <div id="pagination-controls" style="margin-top: 10px;">
-      <button onclick="changePage(-1)" id="prev-btn">Previous</button>
-      <span id="page-info"></span>
-      <button onclick="changePage(1)" id="next-btn">Next</button>
-    </div>
-
+  <div class="card">
+    <h3>Data Log</h3>
+    <button onclick="changePage(-1)">Prev</button> <span id="page-info"></span> <button onclick="changePage(1)">Next</button>
+    <table id="data-table"><thead><tr id="table-header"></tr></thead><tbody id="table-body"></tbody></table>
   </div>
 
   <script>
+    var ws = new WebSocket("ws://" + location.hostname + "/ws");
     var currentPage = 1;
-    var totalPages = 1;
-
-    // Global arrays for pin numbers (updated for ADC1 channels only, 2 NTC, 4 ADC)
-    var NTC_PINS = [32, 33];
-    var ADC_PINS = [34, 35, 36, 39];
-
-    var websocket = new WebSocket("ws://" + window.location.hostname + "/ws");
-    websocket.onmessage = function(event) {
+    
+    ws.onmessage = function(event) {
       var data = JSON.parse(event.data);
-      document.getElementById("current-time").innerHTML = data.currentTime;
-      var ntcHtml = "";
-      for (var i = 0; i < data.ntc_temperatures.length; i++) {
-        ntcHtml += "<div class='sensor'>NTC " + data.ntc_pins[i] + ": " + data.ntc_temperatures[i] + " C</div>";
+      if(data.time) document.getElementById("time").innerHTML = data.time;
+      
+      if(data.sensors) {
+        var html = "";
+        data.sensors.forEach(s => {
+          html += "<div>" + s.name + ": <b>" + s.value + "</b> " + s.unit + "</div>";
+        });
+        document.getElementById("sensors").innerHTML = html;
       }
-      document.getElementById("ntc-temperatures").innerHTML = ntcHtml;
-      var adcHtml = "";
-      for (var i = 0; i < data.adc_pressures.length; i++) { // Use adc_pressures for display
-        var sensorType = (i < 2) ? "LP" : "HP"; // Assuming first 2 are LP, next 2 are HP
-        adcHtml += "<div class='sensor'>ADC " + data.adc_pins[i] + " (" + sensorType + "): " + data.adc_pressures[i] + " Bar</div>";
-      }
-      document.getElementById("adc-values").innerHTML = adcHtml;
 
       if (data.type === "log") {
         var logDiv = document.getElementById("system-logs");
         logDiv.innerHTML += "<div>" + data.message + "</div>";
-        logDiv.scrollTop = logDiv.scrollHeight; // Auto-scroll to bottom
+        logDiv.scrollTop = logDiv.scrollHeight;
       }
     };
 
     function syncTime() {
-      var date = document.getElementById("date-input").value;
-      var time = document.getElementById("time-input").value;
-      if (date && time) {
-        var datetime = new Date(date + "T" + time);
-        var epoch = datetime.getTime() / 1000;
-        websocket.send(JSON.stringify({ type: "sync_time", epoch: epoch }));
-        alert("Time sync request sent: " + datetime.toLocaleString());
-      } else {
-        alert("Please select both date and time.");
-      }
+      var dt = document.getElementById("sync-dt").value;
+      if (dt) {
+        var epoch = new Date(dt).getTime() / 1000;
+        ws.send(JSON.stringify({ type: "sync_time", epoch: epoch }));
+      } else { alert("Select Date/Time"); }
     }
 
-    function fetchTableData(page) {
-      fetch("/data?page=" + page + "&pageSize=10")
-        .then(response => response.json())
-        .then(data => {
-          var tableHeader = document.getElementById("table-header");
-          var tableBody = document.getElementById("table-body");
-          tableHeader.innerHTML = "";
-          tableBody.innerHTML = "";
-
-          if (data.data.length > 0) {
-            // Create header row
-            var headers = Object.keys(data.data[0]);
-            headers.forEach(headerText => {
-              var th = document.createElement("th");
-              th.textContent = headerText;
-              tableHeader.appendChild(th);
-            });
-
-            // Populate table body
-            data.data.forEach(rowData => {
-              var tr = document.createElement("tr");
-              headers.forEach(headerText => {
-                var td = document.createElement("td");
-                td.textContent = rowData[headerText];
-                tr.appendChild(td);
-              });
-              tableBody.appendChild(tr);
-            });
-          } else {
-            tableBody.innerHTML = "<tr><td colspan='" + headers.length + "'>No data available.</td></tr>";
-          }
-
-          currentPage = data.page;
-          totalPages = data.totalPages;
-          document.getElementById("page-info").textContent = "Page " + currentPage + " of " + totalPages;
-          document.getElementById("prev-btn").disabled = currentPage === 1;
-          document.getElementById("next-btn").disabled = currentPage === totalPages;
-        })
-        .catch(error => console.error("Error fetching table data:", error));
+    function fetchTable(page) {
+      fetch("/data?page=" + page + "&pageSize=10").then(r => r.json()).then(d => {
+        var thead = document.getElementById("table-header");
+        var tbody = document.getElementById("table-body");
+        thead.innerHTML = ""; tbody.innerHTML = "";
+        
+        if (d.data.length > 0) {
+          // Reverse array to show newest first for that page
+          var rows = d.data.reverse(); 
+          var headers = Object.keys(rows[0]);
+          headers.forEach(h => { var th = document.createElement("th"); th.innerText = h; thead.appendChild(th); });
+          
+          rows.forEach(r => {
+            var tr = document.createElement("tr");
+            headers.forEach(h => { var td = document.createElement("td"); td.innerText = r[h]; tr.appendChild(td); });
+            tbody.appendChild(tr);
+          });
+        }
+        currentPage = d.page;
+        document.getElementById("page-info").innerText = "Page " + d.page + " of " + d.totalPages;
+      });
     }
 
     function changePage(delta) {
-      var newPage = currentPage + delta;
-      if (newPage >= 1 && newPage <= totalPages) {
-        fetchTableData(newPage);
-      }
+      var newP = currentPage + delta;
+      if (newP > 0) fetchTable(newP);
     }
-
-    // Initial load of table data
-    fetchTableData(currentPage);
+    
+    // Set default datetime picker to now
+    var now = new Date();
+    now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+    document.getElementById("sync-dt").value = now.toISOString().slice(0,16);
+    
+    fetchTable(1);
   </script>
 </body>
 </html>
 )rawliteral";
 
+// ================= SETUP =================
+
 void setup() {
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT);
-  digitalWrite(LED_PIN, LOW); // Ensure LED is off initially
+  digitalWrite(LED_PIN, LOW);
 
-  // Setup WiFi AP
+  // Init ADC resolution
+  analogReadResolution(12); // Default is 12, but good to be explicit
+
+  // WiFi AP
   WiFi.softAP(ssid, password);
-  IPAddress myIP = WiFi.softAPIP();
-  Serial.print("AP IP address: ");
-  Serial.println(myIP);
+  Serial.print("AP IP: "); Serial.println(WiFi.softAPIP());
 
+  // Web Server
   ws.onEvent(onWebSocketEvent);
   server.addHandler(&ws);
-
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
-    request->send_P(200, "text/html", index_html);
-  });
-
-  server.on("/data", HTTP_GET, [](AsyncWebServerRequest *request){
-    readCsvPaginated(request);
-  });
-
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){ request->send_P(200, "text/html", index_html); });
+  server.on("/data", HTTP_GET, readCsvPaginated);
   server.begin();
 
+  // SD Card
   spi_sd.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
-
   if (!SD.begin(SD_CS, spi_sd)) {
-    logMessage("Card Mount Failed. Attempting to format as FAT32...");
-    // Attempt to format the SD card
-    if (SD.cardType() != CARD_NONE) { // Check if card is present before formatting
-      logMessage("Attempting to format SD card as FAT32...");
-      if (false /* SD.h (SDFS) does not have a formatSD() method. Consider using SD_MMC.h for formatting. */) {
-        logMessage("SD card successfully formatted to FAT32! Re-initializing...");
-        SD.end(); // Close current connection
-        delay(100);
-        if (!SD.begin(SD_CS, spi_sd)) {
-          logMessage("SD Card re-initialization after format failed! Giving up.");
-          return;
-        } else {
-          logMessage("SD card mounted successfully after formatting.");
-        }
-      } else {
-        logMessage("SD card formatting failed!");
-        return;
-      }
-    } else {
-      logMessage("No SD card detected to format.");
-      return;
-    }
-  }
-
-  loadTimeSync(); // Load last synchronized time from SD card
-
-  // Find next available log file name
-  currentLogFileName = findNextLogFileName();
-  logMessage("Current log file: " + currentLogFileName);
-
-  // Write CSV header to the new file
-  File dataFile = SD.open(currentLogFileName, FILE_WRITE);
-  if (dataFile) {
-    String header = "Date_Time";
-    for (int i = 0; i < numNtcPins; i++) {
-      header += ",NTC_";
-      header += ntcPins[i];
-      header += "_C";
-    }
-    // Generate header for ADC pressure pins
-    for (int i = 0; i < numAdcPins; i++) {
-      header += ",ADC_";
-      header += adcPins[i];
-      if (i < 2) { // Assuming the first 2 adcPins are low pressure sensors
-        header += "_LP_Bar";
-      } else { // The next 2 adcPins are high pressure sensors
-        header += "_HP_Bar";
-      }
-    }
-    dataFile.println(header);
-    dataFile.close();
+    Serial.println("SD Mount Failed");
+    blinkLED(5, 50); // Fast blink error
   } else {
-    logMessage("Error opening " + currentLogFileName);
+    loadTimeSync();
+    currentLogFileName = findNextLogFileName();
+    logMessage("New Log: " + currentLogFileName);
+
+    // Create Header
+    File f = SD.open(currentLogFileName, FILE_WRITE);
+    if (f) {
+      String header = "Date_Time";
+      for (int i = 0; i < numNtcPins; i++) header += ",NTC_" + String(ntcPins[i]) + "_C";
+      for (int i = 0; i < numPressureSensors; i++) {
+        header += ",ADC_" + String(pressureSensors[i].pin) + "_" + String(pressureSensors[i].type) + "_Bar";
+      }
+      f.println(header);
+      f.close();
+    }
   }
 }
 
-void loop() {
-  unsigned long currentMillis = millis();
+// ================= LOOP =================
 
-  if (currentMillis - lastTimeSaveMillis >= timeSaveInterval) {
-    lastTimeSaveMillis = currentMillis;
+void loop() {
+  unsigned long now = millis();
+
+  // Time Save periodic
+  if (now - lastSyncSaveTime >= syncSaveInterval) {
+    lastSyncSaveTime = now;
     saveTimeSync();
   }
 
-  if (currentMillis - previousMillis >= interval) {
-    previousMillis = currentMillis;
+  // Main Logging Loop
+  if (now - lastLogTime >= logInterval) {
+    lastLogTime = now;
 
-    // Calculate current time
-    time_t nowEpoch = (millis() / 1000) + timeOffset;
-    struct tm * timeinfo;
-    timeinfo = localtime(&nowEpoch);
-
-    char timeChar[9]; // HH:MM:SS\0
-    strftime(timeChar, sizeof(timeChar), "%H:%M:%S", timeinfo);
-    String currentTimeStr = String(timeChar);
-
-    char dateChar[11]; // DD/MM/YYYY\0
-    strftime(dateChar, sizeof(dateChar), "%d/%m/%Y", timeinfo);
-    String currentDateStr = String(dateChar);
-
-    float ntcTemperatures[numNtcPins];
-    for (int i = 0; i < numNtcPins; i++) {
-      ntcTemperatures[i] = readNTC(ntcPins[i]);
+    // 1. Get Formatted Time
+    struct tm timeinfo;
+    if(!getLocalTime(&timeinfo)){
+      // If time not set, default
     }
+    char timeStr[20];
+    strftime(timeStr, sizeof(timeStr), "%d/%m/%Y %H:%M:%S", &timeinfo);
 
-    StaticJsonDocument<512> jsonDoc;
-    jsonDoc["currentTime"] = currentTimeStr;
-    JsonArray adcValues = jsonDoc.createNestedArray("adc");
-    JsonArray adcPinsJson = jsonDoc.createNestedArray("adc_pins");
-    JsonArray ntcTemperaturesJson = jsonDoc.createNestedArray("ntc_temperatures");
-    JsonArray ntcPinsJson = jsonDoc.createNestedArray("ntc_pins");
+    // 2. Prepare JSON Data & CSV Line
+    DynamicJsonDocument jsonDoc(1024);
+    jsonDoc["time"] = timeStr;
+    JsonArray sensors = jsonDoc.createNestedArray("sensors");
+    
+    String csvLine = String(timeStr);
 
-    JsonArray adcPressures = jsonDoc.createNestedArray("adc_pressures"); // New array for pressure values
-    // Read NTC temperatures
-    String dataLine = currentTimeStr; // Use formatted time for SD card timestamp
-
+    // 3. Read NTC
     for (int i = 0; i < numNtcPins; i++) {
-      ntcTemperaturesJson.add(String(ntcTemperatures[i], 2));
-      ntcPinsJson.add(ntcPins[i]);
-      dataLine += ",";
-      dataLine += String(ntcTemperatures[i], 2);
-    }
-
-    for (int i = 0; i < numAdcPins; i++) {
-      int rawAdcValue = analogRead(adcPins[i]);
-      float voltageValue = convertAdcToVoltage(rawAdcValue);
-      float pressureValue;
-
-      // Determine if it's a low or high pressure sensor
-      if (i < 2) { // Assuming the first 2 adcPins are low pressure sensors (GPIO 34, 35)
-        pressureValue = convertVoltageToPressure(voltageValue, LP_MIN_PRESSURE, LP_MAX_PRESSURE, LP_MIN_VOLTAGE, LP_MAX_VOLTAGE);
-      } else { // The next 2 adcPins are high pressure sensors (GPIO 36, 39)
-        pressureValue = convertVoltageToPressure(voltageValue, HP_MIN_PRESSURE, HP_MAX_PRESSURE, HP_MIN_VOLTAGE, HP_MAX_VOLTAGE);
-      }
+      float temp = readNTC(ntcPins[i]);
       
-      adcValues.add(String(voltageValue, 2)); // Add voltage to the general ADC values (for display if needed)
-      adcPinsJson.add(adcPins[i]);
-      adcPressures.add(String(pressureValue, 2)); // Add pressure value to new array
-
-      dataLine += ",";
-      dataLine += String(pressureValue, 2); // Log pressure value with 2 decimal places
+      JsonObject s = sensors.createNestedObject();
+      s["name"] = "NTC " + String(ntcPins[i]);
+      s["value"] = String(temp, 1);
+      s["unit"] = "C";
+      
+      csvLine += "," + String(temp, 2);
     }
 
+    // 4. Read Pressure
+    for (int i = 0; i < numPressureSensors; i++) {
+      // Use raw ADC for calculation and convert to voltage
+      uint32_t rawAdc = analogRead(pressureSensors[i].pin);
+      float voltage = (rawAdc / 4095.0) * 3.3; // Convert raw ADC to Volts
+      float pressure = getPressure(voltage, pressureSensors[i]);
+
+      JsonObject s = sensors.createNestedObject();
+      s["name"] = String(pressureSensors[i].type) + " " + String(pressureSensors[i].pin);
+      s["value"] = String(pressure, 2);
+      s["unit"] = "Bar";
+
+      csvLine += "," + String(pressure, 2);
+    }
+
+    // 5. Send WS
     String jsonString;
     serializeJson(jsonDoc, jsonString);
     ws.textAll(jsonString);
 
+    // 6. Write to SD
     File dataFile = SD.open(currentLogFileName, FILE_APPEND);
-    bool sdWriteSuccess = false;
     if (dataFile) {
-      dataFile.println(dataLine);
+      dataFile.println(csvLine);
       dataFile.close();
-      sdWriteSuccess = true;
-    }
-
-    if (sdWriteSuccess) {
-      blinkNormal();
-      logMessage("SD write OK, normal blink.");
+      blinkLED(1, 50); // Short blink success
     } else {
-      blinkFast();
-      logMessage("SD write FAILED, fast blink.");
+      blinkLED(3, 50); // Fast blink fail
     }
   }
 }
